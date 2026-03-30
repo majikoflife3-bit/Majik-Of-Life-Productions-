@@ -1,9 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, Alert, ActivityIndicator, Modal } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, TextInput, Alert, ActivityIndicator, Modal, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
+import { Video, ResizeMode } from 'expo-av';
+import * as DocumentPicker from 'expo-document-picker';
+import * as ImagePicker from 'expo-image-picker';
 import { useAuth } from '../contexts/AuthContext';
 import { theme } from '../constants/theme';
 import axios from 'axios';
@@ -21,6 +24,8 @@ interface Character {
   description: string;
   image_url?: string;
   image_base64?: string;
+  intro_video?: string;
+  video_filename?: string;
   is_hidden: boolean;
   unlock_condition: string;
   can_give_codes: boolean;
@@ -324,6 +329,117 @@ export default function AdminScreen() {
     setShowCodeModal(true);
   };
 
+  // Upload video for character
+  const uploadCharacterVideo = async (characterId: string) => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: 'video/*',
+        copyToCacheDirectory: true,
+      });
+      
+      if (result.canceled || !result.assets || result.assets.length === 0) {
+        return;
+      }
+      
+      const file = result.assets[0];
+      
+      // Check file size (50MB limit)
+      if (file.size && file.size > 50 * 1024 * 1024) {
+        Alert.alert('Error', 'Video must be under 50MB');
+        return;
+      }
+      
+      setLoading(true);
+      
+      // Create form data
+      const formData = new FormData();
+      formData.append('file', {
+        uri: file.uri,
+        name: file.name || 'video.mp4',
+        type: file.mimeType || 'video/mp4',
+      } as any);
+      
+      const response = await axios.post(
+        `${API_URL}/api/admin/characters/${characterId}/video`,
+        formData,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'multipart/form-data',
+          },
+        }
+      );
+      
+      Alert.alert('Success', `Video uploaded! (${response.data.size_mb}MB)`);
+      loadData();
+    } catch (error: any) {
+      console.error('Video upload error:', error);
+      Alert.alert('Error', error.response?.data?.detail || 'Failed to upload video');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Upload image for character
+  const uploadCharacterImage = async (characterId: string) => {
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.8,
+        base64: true,
+      });
+      
+      if (result.canceled || !result.assets || result.assets.length === 0) {
+        return;
+      }
+      
+      const asset = result.assets[0];
+      
+      setLoading(true);
+      
+      // Upload as base64
+      const imageData = `data:image/jpeg;base64,${asset.base64}`;
+      
+      await axios.put(
+        `${API_URL}/api/admin/characters/${characterId}`,
+        { image_base64: imageData },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      
+      Alert.alert('Success', 'Image uploaded!');
+      loadData();
+    } catch (error: any) {
+      console.error('Image upload error:', error);
+      Alert.alert('Error', error.response?.data?.detail || 'Failed to upload image');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Delete character video
+  const deleteCharacterVideo = async (characterId: string) => {
+    Alert.alert('Delete Video', 'Are you sure?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            await axios.delete(
+              `${API_URL}/api/admin/characters/${characterId}/video`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            loadData();
+          } catch (error) {
+            Alert.alert('Error', 'Failed to delete video');
+          }
+        }
+      }
+    ]);
+  };
+
   // Check admin access
   if (!user || !['admin', 'owner', 'moderator'].includes(user.role)) {
     return (
@@ -406,7 +522,7 @@ export default function AdminScreen() {
                 </TouchableOpacity>
 
                 {characters.map((char) => (
-                  <View key={char.id} style={styles.itemCard}>
+                  <View key={char.id} style={styles.characterCard}>
                     <View style={styles.itemHeader}>
                       {char.image_base64 || char.image_url ? (
                         <Image
@@ -433,9 +549,42 @@ export default function AdminScreen() {
                               <Text style={styles.badgeText}>{char.unlock_condition}</Text>
                             </View>
                           )}
+                          {char.intro_video && (
+                            <View style={[styles.badge, { backgroundColor: theme.colors.success }]}>
+                              <Ionicons name="videocam" size={10} color={theme.colors.text} />
+                              <Text style={[styles.badgeText, { marginLeft: 2 }]}>Video</Text>
+                            </View>
+                          )}
                         </View>
                       </View>
                     </View>
+                    
+                    {/* Upload Buttons */}
+                    <View style={styles.uploadRow}>
+                      <TouchableOpacity
+                        style={styles.uploadButton}
+                        onPress={() => uploadCharacterImage(char.id)}
+                      >
+                        <Ionicons name="image" size={16} color={theme.colors.text} />
+                        <Text style={styles.uploadButtonText}>Image</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.uploadButton, { backgroundColor: theme.colors.secondary }]}
+                        onPress={() => uploadCharacterVideo(char.id)}
+                      >
+                        <Ionicons name="videocam" size={16} color={theme.colors.text} />
+                        <Text style={styles.uploadButtonText}>Video</Text>
+                      </TouchableOpacity>
+                      {char.intro_video && (
+                        <TouchableOpacity
+                          style={[styles.uploadButton, { backgroundColor: theme.colors.error }]}
+                          onPress={() => deleteCharacterVideo(char.id)}
+                        >
+                          <Ionicons name="trash" size={16} color={theme.colors.text} />
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                    
                     <View style={styles.itemActions}>
                       <TouchableOpacity
                         style={styles.actionButton}
@@ -899,6 +1048,32 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  characterCard: {
+    backgroundColor: theme.colors.card,
+    borderRadius: theme.borderRadius.lg,
+    padding: theme.spacing.md,
+    marginBottom: theme.spacing.md,
+  },
+  uploadRow: {
+    flexDirection: 'row',
+    marginTop: theme.spacing.sm,
+    marginBottom: theme.spacing.sm,
+    gap: theme.spacing.sm,
+  },
+  uploadButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: theme.colors.primary,
+    paddingHorizontal: theme.spacing.md,
+    paddingVertical: theme.spacing.sm,
+    borderRadius: theme.borderRadius.sm,
+  },
+  uploadButtonText: {
+    color: theme.colors.text,
+    fontSize: theme.fontSize.sm,
+    fontWeight: '600',
+    marginLeft: theme.spacing.xs,
   },
   itemHeader: {
     flexDirection: 'row',

@@ -497,6 +497,74 @@ async def delete_content(content_id: str, admin: dict = Depends(require_admin)):
     await db.content.delete_one({"id": content_id})
     return {"message": "Content deleted"}
 
+# ===================== VIDEO UPLOAD FOR CHARACTERS =====================
+
+@api_router.post("/admin/characters/{character_id}/video")
+async def upload_character_video(character_id: str, file: UploadFile = File(...), admin: dict = Depends(require_admin)):
+    """Upload a video (like lip-sync intro) for a character"""
+    # Check file type
+    if not file.content_type or not file.content_type.startswith("video/"):
+        raise HTTPException(status_code=400, detail="File must be a video")
+    
+    # Check file size (max 50MB)
+    contents = await file.read()
+    if len(contents) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Video must be under 50MB")
+    
+    # Convert to base64
+    base64_video = base64.b64encode(contents).decode('utf-8')
+    video_data = f"data:{file.content_type};base64,{base64_video}"
+    
+    # Save to character
+    await db.characters.update_one(
+        {"id": character_id},
+        {"$set": {
+            "intro_video": video_data,
+            "video_filename": file.filename,
+            "video_updated_at": datetime.utcnow()
+        }}
+    )
+    
+    return {
+        "message": "Video uploaded successfully",
+        "filename": file.filename,
+        "size_mb": round(len(contents) / (1024 * 1024), 2)
+    }
+
+@api_router.delete("/admin/characters/{character_id}/video")
+async def delete_character_video(character_id: str, admin: dict = Depends(require_admin)):
+    """Delete a character's video"""
+    await db.characters.update_one(
+        {"id": character_id},
+        {"$unset": {"intro_video": "", "video_filename": "", "video_updated_at": ""}}
+    )
+    return {"message": "Video deleted"}
+
+@api_router.get("/characters/{character_id}/video")
+async def get_character_video(character_id: str, user: dict = Depends(get_current_user)):
+    """Get a character's intro video (if user has access)"""
+    character = await db.characters.find_one({"id": character_id})
+    if not character:
+        raise HTTPException(status_code=404, detail="Character not found")
+    
+    # Check access
+    tier = user["subscription_tier"] if user else "free"
+    condition = character.get("unlock_condition", "none")
+    
+    if condition == "premium" and tier != "premium":
+        raise HTTPException(status_code=403, detail="Premium subscription required")
+    elif condition == "basic" and tier not in ["basic", "premium"]:
+        raise HTTPException(status_code=403, detail="Basic subscription required")
+    
+    if not character.get("intro_video"):
+        raise HTTPException(status_code=404, detail="No video available")
+    
+    return {
+        "video": character["intro_video"],
+        "filename": character.get("video_filename"),
+        "character_name": character.get("display_name", character.get("name"))
+    }
+
 # ===================== ADMIN: API SETTINGS =====================
 
 @api_router.get("/admin/settings")
