@@ -622,57 +622,112 @@ async def get_available_voices(admin: dict = Depends(require_moderator)):
 
 @api_router.post("/admin/generate/voice")
 async def generate_voice(request: VoiceGenerateRequest, admin: dict = Depends(require_admin)):
-    """Generate speech audio using ElevenLabs"""
+    """Generate speech audio using ElevenLabs (primary) or OpenAI TTS (backup)"""
+    
+    # Try ElevenLabs first
     api_key = ELEVENLABS_API_KEY
     if not api_key:
         settings = await db.settings.find_one({"id": "settings"})
         api_key = settings.get("elevenlabs_api_key") if settings else None
     
-    if not api_key:
-        raise HTTPException(status_code=400, detail="ElevenLabs API key not configured")
-    
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"https://api.elevenlabs.io/v1/text-to-speech/{request.voice_id}",
-                headers={
-                    "xi-api-key": api_key,
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "text": request.text,
-                    "model_id": "eleven_turbo_v2_5",
-                    "voice_settings": {
-                        "stability": 0.5,
-                        "similarity_boost": 0.75
-                    }
-                },
-                timeout=30.0
-            )
-            response.raise_for_status()
-            
-            # Convert audio to base64
-            audio_base64 = base64.b64encode(response.content).decode('utf-8')
-            audio_data = f"data:audio/mpeg;base64,{audio_base64}"
-            
-            # If character_id provided, save the greeting audio
-            if request.character_id:
-                await db.characters.update_one(
-                    {"id": request.character_id},
-                    {"$set": {"greeting_audio": audio_data}}
+    elevenlabs_error = None
+    if api_key:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"https://api.elevenlabs.io/v1/text-to-speech/{request.voice_id}",
+                    headers={
+                        "xi-api-key": api_key,
+                        "Content-Type": "application/json"
+                    },
+                    json={
+                        "text": request.text,
+                        "model_id": "eleven_turbo_v2_5",
+                        "voice_settings": {
+                            "stability": 0.5,
+                            "similarity_boost": 0.75
+                        }
+                    },
+                    timeout=30.0
                 )
-            
-            return {
-                "audio_base64": audio_data,
-                "voice_id": request.voice_id,
-                "text": request.text
-            }
-    except httpx.HTTPStatusError as e:
-        logger.error(f"ElevenLabs API error: {e.response.text}")
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
+                response.raise_for_status()
+                
+                audio_base64 = base64.b64encode(response.content).decode('utf-8')
+                audio_data = f"data:audio/mpeg;base64,{audio_base64}"
+                
+                if request.character_id:
+                    await db.characters.update_one(
+                        {"id": request.character_id},
+                        {"$set": {"greeting_audio": audio_data}}
+                    )
+                
+                return {
+                    "audio_base64": audio_data,
+                    "voice_id": request.voice_id,
+                    "text": request.text,
+                    "provider": "elevenlabs"
+                }
+        except Exception as e:
+            elevenlabs_error = str(e)
+            logger.warning(f"ElevenLabs failed, falling back to OpenAI TTS: {e}")
+    
+    # Fallback to Edge TTS (free, no API key needed)
+    try:
+        import edge_tts
+        import asyncio
+        import tempfile
+        import os
+        
+        # Map voice preference to Edge TTS voices
+        edge_voices = {
+            "male_casual": "en-US-GuyNeural",       # Good for DJ Zack
+            "female_warm": "en-US-JennyNeural",     # Good for Becky  
+            "female_wise": "en-US-AriaNeural",      # Good for Angela
+            "default": "en-US-ChristopherNeural"
+        }
+        
+        # Pick voice based on ElevenLabs voice ID patterns
+        edge_voice = edge_voices["default"]
+        if request.voice_id in ["CwhRBWXzGAHq8TQ4Fs17", "IKne3meq5aSn9XLyUdCD"]:  # Roger, Charlie (male)
+            edge_voice = edge_voices["male_casual"]
+        elif request.voice_id in ["EXAVITQu4vr4xnSDxMaL", "FGY2WhTYpPnrIDTdsKH5"]:  # Sarah, Laura (female)
+            edge_voice = edge_voices["female_warm"]
+        
+        # Generate audio with edge-tts
+        communicate = edge_tts.Communicate(request.text, edge_voice)
+        
+        # Save to temp file
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
+            tmp_path = tmp_file.name
+        
+        await communicate.save(tmp_path)
+        
+        # Read and encode to base64
+        with open(tmp_path, "rb") as audio_file:
+            audio_bytes = audio_file.read()
+        
+        # Clean up temp file
+        os.unlink(tmp_path)
+        
+        audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
+        audio_data = f"data:audio/mpeg;base64,{audio_base64}"
+        
+        if request.character_id:
+            await db.characters.update_one(
+                {"id": request.character_id},
+                {"$set": {"greeting_audio": audio_data}}
+            )
+        
+        return {
+            "audio_base64": audio_data,
+            "voice_id": edge_voice,
+            "text": request.text,
+            "provider": "edge-tts",
+            "note": "Using Edge TTS (free)" + (f" - ElevenLabs unavailable: {elevenlabs_error}" if elevenlabs_error else "")
+        }
     except Exception as e:
-        logger.error(f"Voice generation error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Edge TTS error: {e}")
+        raise HTTPException(status_code=500, detail=f"Voice generation failed. ElevenLabs: {elevenlabs_error}, Edge TTS: {str(e)}")
 
 @api_router.post("/admin/characters/{character_id}/voice")
 async def set_character_voice(character_id: str, voice_id: str, admin: dict = Depends(require_admin)):
