@@ -79,6 +79,20 @@ export default function HomeScreen() {
           </TouchableOpacity>
         </View>
 
+        {/* Admin Dashboard (for admin/owner/moderator) */}
+        {user && ['admin', 'owner', 'moderator'].includes(user.role) && (
+          <TouchableOpacity style={styles.adminBanner} onPress={() => router.push('/admin')}>
+            <View style={styles.bannerContent}>
+              <Ionicons name="settings" size={24} color={theme.colors.text} />
+              <View style={styles.bannerText}>
+                <Text style={styles.adminBannerTitle}>Admin Dashboard</Text>
+                <Text style={styles.adminBannerSubtitle}>Manage characters, codes & content</Text>
+              </View>
+            </View>
+            <Ionicons name="chevron-forward" size={24} color={theme.colors.text} />
+          </TouchableOpacity>
+        )}
+
         {/* Subscription Banner */}
         {!user || user.subscription_tier === 'free' ? (
           <TouchableOpacity style={styles.subscriptionBanner} onPress={() => router.push('/subscribe')}>
@@ -271,6 +285,26 @@ const styles = StyleSheet.create({
   },
   bannerSubtitle: {
     color: theme.colors.text,
+    fontSize: theme.fontSize.xs,
+  },
+  adminBanner: {
+    backgroundColor: theme.colors.card,
+    borderRadius: theme.borderRadius.lg,
+    padding: theme.spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: theme.spacing.md,
+    borderWidth: 1,
+    borderColor: theme.colors.primary,
+  },
+  adminBannerTitle: {
+    color: theme.colors.primary,
+    fontSize: theme.fontSize.md,
+    fontWeight: 'bold',
+  },
+  adminBannerSubtitle: {
+    color: theme.colors.textSecondary,
     fontSize: theme.fontSize.xs,
   },
   communityCard: {

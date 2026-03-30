@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -12,7 +12,8 @@ import uuid
 from datetime import datetime, timedelta
 import hashlib
 import jwt
-import re
+import base64
+import httpx
 from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 ROOT_DIR = Path(__file__).parent
@@ -23,7 +24,7 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ.get('DB_NAME', 'majik_of_life')]
 
-# JWT Secret
+# Keys
 JWT_SECRET = os.environ.get('JWT_SECRET', 'majik-of-life-secret-key-2024')
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
 
@@ -56,26 +57,124 @@ class User(BaseModel):
     email: str
     name: str
     password_hash: str
-    subscription_tier: str = "free"  # free, basic, premium
+    subscription_tier: str = "free"
+    role: str = "user"  # user, moderator, admin, owner
     created_at: datetime = Field(default_factory=datetime.utcnow)
     interaction_points: int = 0
     unlocked_angela: bool = False
     discount_codes: List[str] = []
+    permissions: List[str] = []  # For moderators: what they can access
 
 class UserResponse(BaseModel):
     id: str
     email: str
     name: str
     subscription_tier: str
+    role: str
     interaction_points: int
     unlocked_angela: bool
     discount_codes: List[str]
+    permissions: List[str] = []
+
+class Character(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    display_name: str  # e.g., "DJ Zack" vs "Zack"
+    role: str  # e.g., "Radio DJ", "Store Clerk", "Community Guide"
+    description: str
+    personality: str  # AI personality prompt
+    image_url: Optional[str] = None
+    image_base64: Optional[str] = None
+    video_url: Optional[str] = None
+    voice_id: Optional[str] = None  # ElevenLabs voice ID
+    voice_settings: Dict[str, Any] = {}
+    is_hidden: bool = False  # Hidden until unlocked
+    unlock_condition: str = "none"  # none, basic, premium, special
+    can_give_codes: bool = False
+    available_codes: List[str] = []
+    code_limit: int = 0
+    greeting: str = "Hi!"
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_by: str = ""
+    is_active: bool = True
+
+class CharacterCreate(BaseModel):
+    name: str
+    display_name: str
+    role: str
+    description: str
+    personality: str
+    image_url: Optional[str] = None
+    is_hidden: bool = False
+    unlock_condition: str = "none"
+    can_give_codes: bool = False
+    greeting: str = "Hi!"
+
+class DiscountCode(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    code: str
+    name: str  # Display name
+    discount_type: str = "percent"  # percent, fixed, freebie
+    discount_value: float  # Percentage or fixed amount
+    description: str = ""
+    assigned_to: Optional[str] = None  # Character ID who can give this code
+    valid_from: datetime = Field(default_factory=datetime.utcnow)
+    valid_until: Optional[datetime] = None
+    max_uses: int = 100
+    used_count: int = 0
+    is_active: bool = True
+    tier_required: str = "free"
+    created_by: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class DiscountCodeCreate(BaseModel):
+    code: str
+    name: str
+    discount_type: str = "percent"
+    discount_value: float
+    description: str = ""
+    assigned_to: Optional[str] = None
+    valid_until: Optional[datetime] = None
+    max_uses: int = 100
+    tier_required: str = "free"
+
+class ContentItem(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    title: str
+    content_type: str  # image, video, storybook, audiobook, song
+    description: str = ""
+    file_url: Optional[str] = None
+    file_base64: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    tier_required: str = "free"
+    category: str = ""
+    tags: List[str] = []
+    is_published: bool = True
+    publish_date: Optional[datetime] = None
+    created_by: str = ""
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class ContentCreate(BaseModel):
+    title: str
+    content_type: str
+    description: str = ""
+    tier_required: str = "free"
+    category: str = ""
+    tags: List[str] = []
+    is_published: bool = True
+
+class APISettings(BaseModel):
+    id: str = "settings"
+    elevenlabs_api_key: Optional[str] = None
+    did_api_key: Optional[str] = None
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_by: str = ""
 
 class Track(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     title: str
     artist: str
-    source: str  # "youtube" or "majik"
+    source: str
     url: str
     thumbnail: Optional[str] = None
     duration: Optional[int] = None
@@ -96,35 +195,37 @@ class PlaylistCreate(BaseModel):
 class ChatMessage(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
-    character: str  # "zack", "becky", "angela"
-    role: str  # "user" or "assistant"
+    character: str
+    character_id: Optional[str] = None
+    role: str
     content: str
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
 class ChatRequest(BaseModel):
     character: str
+    character_id: Optional[str] = None
     message: str
 
 class StoreProduct(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     name: str
     description: str
-    category: str  # "songs", "stories", "video_books", "bundles"
+    category: str
     price: float
     tier_required: str = "free"
     image_url: Optional[str] = None
 
-class DiscountCode(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    code: str
-    discount_percent: int
-    created_by: str  # "becky", "angela", "zack", "majik"
-    valid_until: datetime
-    used_count: int = 0
-    max_uses: int = 100
-
 class YouTubeSearchRequest(BaseModel):
     query: str
+
+class ImageGenerateRequest(BaseModel):
+    prompt: str
+    character_id: Optional[str] = None
+
+class RoleUpdate(BaseModel):
+    user_id: str
+    new_role: str
+    permissions: List[str] = []
 
 # ===================== AUTH HELPERS =====================
 
@@ -148,6 +249,20 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     except:
         return None
 
+async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    if user.get("role") not in ["admin", "owner"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+async def require_moderator(user: dict = Depends(get_current_user)) -> dict:
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    if user.get("role") not in ["moderator", "admin", "owner"]:
+        raise HTTPException(status_code=403, detail="Moderator access required")
+    return user
+
 # ===================== AUTH ROUTES =====================
 
 @api_router.post("/auth/register")
@@ -156,10 +271,15 @@ async def register(user_data: UserCreate):
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
     
+    # First user becomes owner
+    user_count = await db.users.count_documents({})
+    role = "owner" if user_count == 0 else "user"
+    
     user = User(
         email=user_data.email,
         name=user_data.name,
-        password_hash=hash_password(user_data.password)
+        password_hash=hash_password(user_data.password),
+        role=role
     )
     await db.users.insert_one(user.dict())
     token = create_token(user.id)
@@ -171,9 +291,11 @@ async def register(user_data: UserCreate):
             email=user.email,
             name=user.name,
             subscription_tier=user.subscription_tier,
+            role=user.role,
             interaction_points=user.interaction_points,
             unlocked_angela=user.unlocked_angela,
-            discount_codes=user.discount_codes
+            discount_codes=user.discount_codes,
+            permissions=user.permissions
         )
     }
 
@@ -191,9 +313,11 @@ async def login(credentials: UserLogin):
             email=user["email"],
             name=user["name"],
             subscription_tier=user["subscription_tier"],
+            role=user.get("role", "user"),
             interaction_points=user.get("interaction_points", 0),
             unlocked_angela=user.get("unlocked_angela", False),
-            discount_codes=user.get("discount_codes", [])
+            discount_codes=user.get("discount_codes", []),
+            permissions=user.get("permissions", [])
         )
     }
 
@@ -206,9 +330,11 @@ async def get_me(user: dict = Depends(get_current_user)):
         email=user["email"],
         name=user["name"],
         subscription_tier=user["subscription_tier"],
+        role=user.get("role", "user"),
         interaction_points=user.get("interaction_points", 0),
         unlocked_angela=user.get("unlocked_angela", False),
-        discount_codes=user.get("discount_codes", [])
+        discount_codes=user.get("discount_codes", []),
+        permissions=user.get("permissions", [])
     )
 
 @api_router.post("/auth/upgrade")
@@ -225,14 +351,262 @@ async def upgrade_subscription(tier: str, user: dict = Depends(get_current_user)
     await db.users.update_one({"id": user["id"]}, {"$set": update_data})
     return {"message": f"Upgraded to {tier}", "tier": tier}
 
+# ===================== ADMIN: USER MANAGEMENT =====================
+
+@api_router.get("/admin/users")
+async def get_all_users(admin: dict = Depends(require_admin)):
+    users = await db.users.find().to_list(1000)
+    return {"users": [UserResponse(
+        id=u["id"],
+        email=u["email"],
+        name=u["name"],
+        subscription_tier=u["subscription_tier"],
+        role=u.get("role", "user"),
+        interaction_points=u.get("interaction_points", 0),
+        unlocked_angela=u.get("unlocked_angela", False),
+        discount_codes=u.get("discount_codes", []),
+        permissions=u.get("permissions", [])
+    ) for u in users]}
+
+@api_router.post("/admin/users/role")
+async def update_user_role(role_update: RoleUpdate, admin: dict = Depends(require_admin)):
+    if role_update.new_role not in ["user", "moderator", "admin"]:
+        raise HTTPException(status_code=400, detail="Invalid role")
+    
+    # Only owner can make admins
+    if role_update.new_role == "admin" and admin.get("role") != "owner":
+        raise HTTPException(status_code=403, detail="Only owner can assign admin role")
+    
+    await db.users.update_one(
+        {"id": role_update.user_id},
+        {"$set": {"role": role_update.new_role, "permissions": role_update.permissions}}
+    )
+    return {"message": f"User role updated to {role_update.new_role}"}
+
+# ===================== ADMIN: CHARACTER MANAGEMENT =====================
+
+@api_router.get("/admin/characters")
+async def get_all_characters(admin: dict = Depends(require_moderator)):
+    characters = await db.characters.find().to_list(100)
+    return {"characters": characters}
+
+@api_router.post("/admin/characters")
+async def create_character(char_data: CharacterCreate, admin: dict = Depends(require_admin)):
+    character = Character(
+        **char_data.dict(),
+        created_by=admin["id"]
+    )
+    await db.characters.insert_one(character.dict())
+    return character.dict()
+
+@api_router.put("/admin/characters/{character_id}")
+async def update_character(character_id: str, updates: Dict[str, Any], admin: dict = Depends(require_admin)):
+    updates["updated_at"] = datetime.utcnow()
+    await db.characters.update_one({"id": character_id}, {"$set": updates})
+    character = await db.characters.find_one({"id": character_id})
+    return character
+
+@api_router.delete("/admin/characters/{character_id}")
+async def delete_character(character_id: str, admin: dict = Depends(require_admin)):
+    await db.characters.delete_one({"id": character_id})
+    return {"message": "Character deleted"}
+
+@api_router.post("/admin/characters/{character_id}/image")
+async def upload_character_image(character_id: str, file: UploadFile = File(...), admin: dict = Depends(require_admin)):
+    contents = await file.read()
+    base64_image = base64.b64encode(contents).decode('utf-8')
+    
+    await db.characters.update_one(
+        {"id": character_id},
+        {"$set": {"image_base64": f"data:image/{file.content_type.split('/')[-1]};base64,{base64_image}"}}
+    )
+    return {"message": "Image uploaded"}
+
+# ===================== ADMIN: DISCOUNT CODES =====================
+
+@api_router.get("/admin/codes")
+async def get_all_codes(admin: dict = Depends(require_moderator)):
+    codes = await db.discount_codes.find().to_list(1000)
+    return {"codes": codes}
+
+@api_router.post("/admin/codes")
+async def create_discount_code(code_data: DiscountCodeCreate, admin: dict = Depends(require_admin)):
+    # Check if code already exists
+    existing = await db.discount_codes.find_one({"code": code_data.code.upper()})
+    if existing:
+        raise HTTPException(status_code=400, detail="Code already exists")
+    
+    code = DiscountCode(
+        **code_data.dict(),
+        code=code_data.code.upper(),
+        created_by=admin["id"]
+    )
+    await db.discount_codes.insert_one(code.dict())
+    return code.dict()
+
+@api_router.put("/admin/codes/{code_id}")
+async def update_discount_code(code_id: str, updates: Dict[str, Any], admin: dict = Depends(require_admin)):
+    if "code" in updates:
+        updates["code"] = updates["code"].upper()
+    await db.discount_codes.update_one({"id": code_id}, {"$set": updates})
+    code = await db.discount_codes.find_one({"id": code_id})
+    return code
+
+@api_router.delete("/admin/codes/{code_id}")
+async def delete_discount_code(code_id: str, admin: dict = Depends(require_admin)):
+    await db.discount_codes.delete_one({"id": code_id})
+    return {"message": "Code deleted"}
+
+# ===================== ADMIN: CONTENT MANAGEMENT =====================
+
+@api_router.get("/admin/content")
+async def get_all_content(admin: dict = Depends(require_moderator)):
+    content = await db.content.find().to_list(1000)
+    return {"content": content}
+
+@api_router.post("/admin/content")
+async def create_content(content_data: ContentCreate, admin: dict = Depends(require_admin)):
+    content = ContentItem(
+        **content_data.dict(),
+        created_by=admin["id"]
+    )
+    await db.content.insert_one(content.dict())
+    return content.dict()
+
+@api_router.post("/admin/content/{content_id}/upload")
+async def upload_content_file(content_id: str, file: UploadFile = File(...), admin: dict = Depends(require_admin)):
+    contents = await file.read()
+    base64_file = base64.b64encode(contents).decode('utf-8')
+    content_type = file.content_type or "application/octet-stream"
+    
+    await db.content.update_one(
+        {"id": content_id},
+        {"$set": {"file_base64": f"data:{content_type};base64,{base64_file}"}}
+    )
+    return {"message": "File uploaded"}
+
+@api_router.put("/admin/content/{content_id}")
+async def update_content(content_id: str, updates: Dict[str, Any], admin: dict = Depends(require_admin)):
+    await db.content.update_one({"id": content_id}, {"$set": updates})
+    content = await db.content.find_one({"id": content_id})
+    return content
+
+@api_router.delete("/admin/content/{content_id}")
+async def delete_content(content_id: str, admin: dict = Depends(require_admin)):
+    await db.content.delete_one({"id": content_id})
+    return {"message": "Content deleted"}
+
+# ===================== ADMIN: API SETTINGS =====================
+
+@api_router.get("/admin/settings")
+async def get_api_settings(admin: dict = Depends(require_admin)):
+    settings = await db.settings.find_one({"id": "settings"})
+    if not settings:
+        settings = APISettings().dict()
+        await db.settings.insert_one(settings)
+        settings = await db.settings.find_one({"id": "settings"})
+    
+    # Remove MongoDB _id field and mask API keys
+    result = {
+        "id": settings.get("id", "settings"),
+        "elevenlabs_api_key": None,
+        "did_api_key": None,
+        "updated_at": settings.get("updated_at"),
+        "updated_by": settings.get("updated_by", "")
+    }
+    
+    if settings.get("elevenlabs_api_key"):
+        result["elevenlabs_api_key"] = "***" + settings["elevenlabs_api_key"][-4:]
+    if settings.get("did_api_key"):
+        result["did_api_key"] = "***" + settings["did_api_key"][-4:]
+    
+    return result
+
+@api_router.post("/admin/settings")
+async def update_api_settings(
+    elevenlabs_api_key: Optional[str] = None,
+    did_api_key: Optional[str] = None,
+    admin: dict = Depends(require_admin)
+):
+    updates = {"updated_at": datetime.utcnow(), "updated_by": admin["id"]}
+    if elevenlabs_api_key:
+        updates["elevenlabs_api_key"] = elevenlabs_api_key
+    if did_api_key:
+        updates["did_api_key"] = did_api_key
+    
+    await db.settings.update_one(
+        {"id": "settings"},
+        {"$set": updates},
+        upsert=True
+    )
+    return {"message": "Settings updated"}
+
+# ===================== AI IMAGE GENERATION =====================
+
+@api_router.post("/admin/generate/image")
+async def generate_image(request: ImageGenerateRequest, admin: dict = Depends(require_admin)):
+    """Generate an image using OpenAI"""
+    try:
+        from openai import OpenAI
+        
+        client = OpenAI(
+            api_key=EMERGENT_LLM_KEY,
+            base_url="https://api.openai.com/v1"
+        )
+        
+        response = client.images.generate(
+            model="dall-e-3",
+            prompt=request.prompt,
+            size="1024x1024",
+            quality="standard",
+            n=1,
+        )
+        
+        image_url = response.data[0].url
+        
+        # If character_id provided, update character
+        if request.character_id:
+            await db.characters.update_one(
+                {"id": request.character_id},
+                {"$set": {"image_url": image_url}}
+            )
+        
+        return {"image_url": image_url}
+    except Exception as e:
+        logger.error(f"Image generation error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ===================== PUBLIC CHARACTERS =====================
+
+@api_router.get("/characters")
+async def get_public_characters(user: dict = Depends(get_current_user)):
+    """Get characters available to the user based on their tier"""
+    tier = user["subscription_tier"] if user else "free"
+    unlocked_angela = user.get("unlocked_angela", False) if user else False
+    
+    characters = await db.characters.find({"is_active": True}).to_list(100)
+    
+    # Filter based on unlock conditions
+    available = []
+    for char in characters:
+        condition = char.get("unlock_condition", "none")
+        if condition == "none":
+            available.append(char)
+        elif condition == "basic" and tier in ["basic", "premium"]:
+            available.append(char)
+        elif condition == "premium" and tier == "premium":
+            available.append(char)
+        elif condition == "special" and unlocked_angela:
+            available.append(char)
+    
+    return {"characters": available}
+
 # ===================== MUSIC & PLAYLISTS =====================
 
 @api_router.get("/tracks/majik")
 async def get_majik_tracks(user: dict = Depends(get_current_user)):
-    """Get all Majik Of Life studio tracks"""
     tier = user["subscription_tier"] if user else "free"
     
-    # Sample Majik Of Life tracks (in real app, these would come from database)
     tracks = [
         {"id": "m1", "title": "Healing Vibes", "artist": "Majik Of Life", "source": "majik", "url": "", "tier_required": "free", "thumbnail": "https://d2xsxph8kpxj0f.cloudfront.net/310519663457876168/hf8FUVoSxbPtb7JxMh7PmM/dj-zack_67fa09e4.png"},
         {"id": "m2", "title": "Midnight Dreams", "artist": "DJ Zack", "source": "majik", "url": "", "tier_required": "free", "thumbnail": "https://d2xsxph8kpxj0f.cloudfront.net/310519663457876168/hf8FUVoSxbPtb7JxMh7PmM/dj-zack_67fa09e4.png"},
@@ -250,12 +624,9 @@ async def get_majik_tracks(user: dict = Depends(get_current_user)):
 
 @api_router.post("/youtube/search")
 async def search_youtube(request: YouTubeSearchRequest):
-    """Search for YouTube videos (returns mock data for URLs to open in YouTube)"""
     query = request.query
-    # Generate YouTube search URL and mock results
     search_url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
     
-    # Mock results that would come from YouTube
     mock_results = [
         {"id": f"yt_{i}", "title": f"{query} - Result {i+1}", "artist": "YouTube", "source": "youtube", 
          "url": f"https://www.youtube.com/watch?v=mock{i}", "thumbnail": "https://img.youtube.com/vi/dQw4w9WgXcQ/0.jpg"}
@@ -287,7 +658,6 @@ async def create_playlist(playlist_data: PlaylistCreate, user: dict = Depends(ge
 
 @api_router.post("/playlists/one-click-add")
 async def one_click_add_all(user: dict = Depends(get_current_user)):
-    """One-click add all available Majik Of Life tracks to a new playlist"""
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
@@ -304,7 +674,6 @@ async def one_click_add_all(user: dict = Depends(get_current_user)):
 
 @api_router.post("/playlists/combine")
 async def combine_playlists(majik_tracks: List[Dict], youtube_tracks: List[Dict], name: str, user: dict = Depends(get_current_user)):
-    """Combine Majik Of Life and YouTube tracks into one shuffled playlist"""
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
@@ -322,7 +691,6 @@ async def combine_playlists(majik_tracks: List[Dict], youtube_tracks: List[Dict]
 
 @api_router.get("/daily-theme")
 async def get_daily_theme():
-    """Get the daily themed playlist"""
     themes = ["Chill Vibes Monday", "Turbo Tuesday", "Wellness Wednesday", "Throwback Thursday", "Feel Good Friday", "Soul Saturday", "Spiritual Sunday"]
     day = datetime.now().weekday()
     theme = themes[day]
@@ -335,12 +703,19 @@ async def get_daily_theme():
 
 # ===================== CHAT WITH CHARACTERS =====================
 
-CHARACTER_PROMPTS = {
-    "zack": """You are DJ Zack from Majik Of Life Studio. You're a laid-back, soulful DJ who loves mixing beats and helping people find their groove. You're on a healing journey with Becky and you're passionate about music therapy. You speak casually, use music references, and occasionally mention upcoming mixes or radio contests. Keep responses conversational and supportive. You can offer radio station contest codes for interaction milestones.""",
-    
-    "becky": """You are Becky, the friendly store clerk at Majik Of Life Studio. You help customers browse premium songs, story chapters, and video books. You're warm, helpful, and knowledgeable about all the products. You're also on a healing journey with Zack. You can offer discount codes for the store based on customer interactions and milestones. Keep responses helpful and enthusiastic about the products.""",
-    
-    "angela": """You are Angela Seals, a special guide in the Majik Of Life community. You help run the community and groups alongside Zack and Becky. You're wise, supportive, and offer exclusive community discount codes. You were hidden until the user unlocked premium access, making your appearance special. You're warm but mysterious, and you help users navigate the deeper aspects of the Majik Of Life journey."""
+DEFAULT_CHARACTERS = {
+    "zack": {
+        "name": "DJ Zack",
+        "personality": """You are DJ Zack from Majik Of Life Studio. You're a laid-back, soulful DJ who loves mixing beats and helping people find their groove. You're on a healing journey with Becky and you're passionate about music therapy. You speak casually, use music references, and occasionally mention upcoming mixes or radio contests. Keep responses conversational and supportive. You can offer radio station contest codes for interaction milestones."""
+    },
+    "becky": {
+        "name": "Becky",
+        "personality": """You are Becky, the friendly store clerk at Majik Of Life Studio. You help customers browse premium songs, story chapters, and video books. You're warm, helpful, and knowledgeable about all the products. You're also on a healing journey with Zack. You can offer discount codes for the store based on customer interactions and milestones. Keep responses helpful and enthusiastic about the products."""
+    },
+    "angela": {
+        "name": "Angela Seals",
+        "personality": """You are Angela Seals, a special guide in the Majik Of Life community. You help run the community and groups alongside Zack and Becky. You're wise, supportive, and offer exclusive community discount codes. You were hidden until the user unlocked premium access, making your appearance special. You're warm but mysterious, and you help users navigate the deeper aspects of the Majik Of Life journey."""
+    }
 }
 
 @api_router.post("/chat")
@@ -348,19 +723,40 @@ async def chat_with_character(request: ChatRequest, user: dict = Depends(get_cur
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
-    character = request.character.lower()
+    character_key = request.character.lower()
     
-    # Angela is only available for premium users who have unlocked her
-    if character == "angela" and not user.get("unlocked_angela", False):
-        raise HTTPException(status_code=403, detail="Angela is only available to premium subscribers")
+    # Try to get custom character from DB first
+    custom_char = None
+    if request.character_id:
+        custom_char = await db.characters.find_one({"id": request.character_id})
+    elif character_key not in DEFAULT_CHARACTERS:
+        custom_char = await db.characters.find_one({"name": {"$regex": f"^{character_key}$", "$options": "i"}})
     
-    if character not in CHARACTER_PROMPTS:
+    # Determine personality
+    if custom_char:
+        personality = custom_char.get("personality", DEFAULT_CHARACTERS.get(character_key, {}).get("personality", "You are a helpful assistant."))
+        char_name = custom_char.get("display_name", custom_char.get("name"))
+        
+        # Check unlock condition
+        condition = custom_char.get("unlock_condition", "none")
+        tier = user.get("subscription_tier", "free")
+        if condition == "premium" and tier != "premium":
+            raise HTTPException(status_code=403, detail=f"{char_name} is only available to premium subscribers")
+        elif condition == "basic" and tier not in ["basic", "premium"]:
+            raise HTTPException(status_code=403, detail=f"{char_name} requires at least basic subscription")
+    elif character_key in DEFAULT_CHARACTERS:
+        if character_key == "angela" and not user.get("unlocked_angela", False):
+            raise HTTPException(status_code=403, detail="Angela is only available to premium subscribers")
+        personality = DEFAULT_CHARACTERS[character_key]["personality"]
+        char_name = DEFAULT_CHARACTERS[character_key]["name"]
+    else:
         raise HTTPException(status_code=400, detail="Invalid character")
     
     # Save user message
     user_msg = ChatMessage(
         user_id=user["id"],
-        character=character,
+        character=character_key,
+        character_id=request.character_id,
         role="user",
         content=request.message
     )
@@ -380,25 +776,22 @@ async def chat_with_character(request: ChatRequest, user: dict = Depends(get_cur
         milestone_message = "\n\n🎉 WOW! 100 interactions! You're a true fan! Code: MAJIK20"
     
     try:
-        # Get recent chat history for context
         recent_messages = await db.chat_messages.find({
             "user_id": user["id"],
-            "character": character
+            "character": character_key
         }).sort("timestamp", -1).limit(10).to_list(10)
         
-        # Build context from history
         history_context = ""
         if recent_messages:
             history_context = "\n\nRecent conversation:\n"
-            for msg in reversed(recent_messages[1:]):  # Exclude current message
-                role = "User" if msg["role"] == "user" else character.capitalize()
+            for msg in reversed(recent_messages[1:]):
+                role = "User" if msg["role"] == "user" else char_name
                 history_context += f"{role}: {msg['content']}\n"
         
-        # Generate AI response
         chat = LlmChat(
             api_key=EMERGENT_LLM_KEY,
-            session_id=f"{user['id']}_{character}",
-            system_message=CHARACTER_PROMPTS[character] + history_context
+            session_id=f"{user['id']}_{character_key}",
+            system_message=personality + history_context
         ).with_model("openai", "gpt-4o")
         
         response = await chat.send_message(UserMessage(text=request.message))
@@ -406,18 +799,17 @@ async def chat_with_character(request: ChatRequest, user: dict = Depends(get_cur
         
     except Exception as e:
         logger.error(f"Chat error: {e}")
-        # Fallback responses
         fallback_responses = {
             "zack": f"Hey! Thanks for reaching out. The studio's a bit busy right now, but I'll get back to you soon! Keep vibing! 🎧{milestone_message}",
             "becky": f"Hi there! Thanks for stopping by the store. Let me know if you need help finding anything! 💜{milestone_message}",
             "angela": f"Welcome to the inner circle. I sense great potential in you. Let's explore the deeper journey together. ✨{milestone_message}"
         }
-        response_text = fallback_responses.get(character, "Thanks for your message!")
+        response_text = fallback_responses.get(character_key, f"Thanks for your message!{milestone_message}")
     
-    # Save assistant message
     assistant_msg = ChatMessage(
         user_id=user["id"],
-        character=character,
+        character=character_key,
+        character_id=request.character_id,
         role="assistant",
         content=response_text
     )
@@ -425,7 +817,7 @@ async def chat_with_character(request: ChatRequest, user: dict = Depends(get_cur
     
     return {
         "response": response_text,
-        "character": character,
+        "character": character_key,
         "interaction_points": new_points
     }
 
@@ -447,7 +839,6 @@ async def get_chat_history(character: str, user: dict = Depends(get_current_user
 async def get_store_products(user: dict = Depends(get_current_user)):
     tier = user["subscription_tier"] if user else "free"
     
-    # Sample products
     products = [
         {"id": "p1", "name": "Healing Vibes EP", "description": "5 exclusive healing tracks", "category": "songs", "price": 4.99, "tier_required": "free"},
         {"id": "p2", "name": "Chapter 1: The Beginning", "description": "Zack & Becky's origin story", "category": "stories", "price": 2.99, "tier_required": "free"},
@@ -460,7 +851,6 @@ async def get_store_products(user: dict = Depends(get_current_user)):
     tier_order = {"free": 0, "basic": 1, "premium": 2}
     user_tier_level = tier_order.get(tier, 0)
     
-    # Mark which products are accessible
     for product in products:
         product["accessible"] = tier_order.get(product["tier_required"], 0) <= user_tier_level
     
@@ -471,21 +861,47 @@ async def validate_discount_code(code: str, user: dict = Depends(get_current_use
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
-    # Check for milestone codes
+    # Check database for custom codes
+    db_code = await db.discount_codes.find_one({"code": code.upper(), "is_active": True})
+    if db_code:
+        # Check tier requirement
+        tier_order = {"free": 0, "basic": 1, "premium": 2}
+        user_tier = tier_order.get(user.get("subscription_tier", "free"), 0)
+        code_tier = tier_order.get(db_code.get("tier_required", "free"), 0)
+        
+        if user_tier < code_tier:
+            raise HTTPException(status_code=403, detail=f"This code requires {db_code['tier_required']} subscription")
+        
+        # Check max uses
+        if db_code.get("used_count", 0) >= db_code.get("max_uses", 100):
+            return {"valid": False, "message": "Code has reached maximum uses"}
+        
+        # Update used count
+        await db.discount_codes.update_one({"id": db_code["id"]}, {"$inc": {"used_count": 1}})
+        
+        return {
+            "valid": True,
+            "discount_type": db_code.get("discount_type", "percent"),
+            "discount_value": db_code.get("discount_value", 0),
+            "code": db_code["code"],
+            "name": db_code.get("name", "")
+        }
+    
+    # Fallback to hardcoded codes
     valid_codes = {
-        "MAJIK5": 5,
-        "MAJIK10": 10,
-        "MAJIK20": 20,
-        "BECKY15": 15,  # Becky's special code
-        "ZACKRADIO": 10,  # Zack's contest code
-        "ANGELA25": 25,  # Angela's exclusive code (premium only)
+        "MAJIK5": {"percent": 5},
+        "MAJIK10": {"percent": 10},
+        "MAJIK20": {"percent": 20},
+        "BECKY15": {"percent": 15},
+        "ZACKRADIO": {"percent": 10},
+        "ANGELA25": {"percent": 25},
     }
     
     code_upper = code.upper()
     if code_upper in valid_codes:
         if code_upper == "ANGELA25" and not user.get("unlocked_angela", False):
             raise HTTPException(status_code=403, detail="This code is only for premium members")
-        return {"valid": True, "discount_percent": valid_codes[code_upper], "code": code_upper}
+        return {"valid": True, "discount_percent": valid_codes[code_upper]["percent"], "code": code_upper}
     
     return {"valid": False, "message": "Invalid code"}
 
@@ -566,7 +982,7 @@ async def get_subscription_info():
 
 @api_router.get("/")
 async def root():
-    return {"message": "Majik Of Life Studio API", "version": "1.0"}
+    return {"message": "Majik Of Life Studio API", "version": "2.0"}
 
 @api_router.get("/health")
 async def health():

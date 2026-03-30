@@ -10,9 +10,11 @@ interface User {
   email: string;
   name: string;
   subscription_tier: string;
+  role: string;
   interaction_points: number;
   unlocked_angela: boolean;
   discount_codes: string[];
+  permissions: string[];
 }
 
 interface AuthContextType {
