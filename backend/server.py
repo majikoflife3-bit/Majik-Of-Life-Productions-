@@ -27,6 +27,7 @@ db = client[os.environ.get('DB_NAME', 'majik_of_life')]
 # Keys
 JWT_SECRET = os.environ.get('JWT_SECRET', 'majik-of-life-secret-key-2024')
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+ELEVENLABS_API_KEY = os.environ.get('ELEVENLABS_API_KEY', '')
 
 # Create the main app
 app = FastAPI(title="Majik Of Life Studio API")
@@ -575,6 +576,112 @@ async def generate_image(request: ImageGenerateRequest, admin: dict = Depends(re
     except Exception as e:
         logger.error(f"Image generation error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+# ===================== AI VOICE GENERATION (ElevenLabs) =====================
+
+class VoiceGenerateRequest(BaseModel):
+    text: str
+    voice_id: Optional[str] = "EXAVITQu4vr4xnSDxMaL"  # Default: Sarah
+    character_id: Optional[str] = None
+
+@api_router.get("/voices")
+async def get_available_voices(admin: dict = Depends(require_moderator)):
+    """Get list of available ElevenLabs voices"""
+    api_key = ELEVENLABS_API_KEY
+    if not api_key:
+        # Try to get from database
+        settings = await db.settings.find_one({"id": "settings"})
+        api_key = settings.get("elevenlabs_api_key") if settings else None
+    
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ElevenLabs API key not configured")
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                "https://api.elevenlabs.io/v1/voices",
+                headers={"xi-api-key": api_key}
+            )
+            response.raise_for_status()
+            data = response.json()
+            
+            # Return simplified voice list
+            voices = [
+                {
+                    "voice_id": v["voice_id"],
+                    "name": v["name"],
+                    "category": v.get("category", ""),
+                    "description": v.get("labels", {})
+                }
+                for v in data.get("voices", [])
+            ]
+            return {"voices": voices}
+    except Exception as e:
+        logger.error(f"Error fetching voices: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/admin/generate/voice")
+async def generate_voice(request: VoiceGenerateRequest, admin: dict = Depends(require_admin)):
+    """Generate speech audio using ElevenLabs"""
+    api_key = ELEVENLABS_API_KEY
+    if not api_key:
+        settings = await db.settings.find_one({"id": "settings"})
+        api_key = settings.get("elevenlabs_api_key") if settings else None
+    
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ElevenLabs API key not configured")
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{request.voice_id}",
+                headers={
+                    "xi-api-key": api_key,
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "text": request.text,
+                    "model_id": "eleven_turbo_v2_5",
+                    "voice_settings": {
+                        "stability": 0.5,
+                        "similarity_boost": 0.75
+                    }
+                },
+                timeout=30.0
+            )
+            response.raise_for_status()
+            
+            # Convert audio to base64
+            audio_base64 = base64.b64encode(response.content).decode('utf-8')
+            audio_data = f"data:audio/mpeg;base64,{audio_base64}"
+            
+            # If character_id provided, save the greeting audio
+            if request.character_id:
+                await db.characters.update_one(
+                    {"id": request.character_id},
+                    {"$set": {"greeting_audio": audio_data}}
+                )
+            
+            return {
+                "audio_base64": audio_data,
+                "voice_id": request.voice_id,
+                "text": request.text
+            }
+    except httpx.HTTPStatusError as e:
+        logger.error(f"ElevenLabs API error: {e.response.text}")
+        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
+    except Exception as e:
+        logger.error(f"Voice generation error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/admin/characters/{character_id}/voice")
+async def set_character_voice(character_id: str, voice_id: str, admin: dict = Depends(require_admin)):
+    """Assign a voice to a character"""
+    await db.characters.update_one(
+        {"id": character_id},
+        {"$set": {"voice_id": voice_id}}
+    )
+    return {"message": "Voice assigned to character"}
 
 # ===================== PUBLIC CHARACTERS =====================
 
